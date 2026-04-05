@@ -51,6 +51,87 @@ class WhisperTranscriber {
     private val TAG = "WhisperTranscriber"
     private var currentTranscriptionJob: Job? = null
 
+    fun transcribeSync(
+        context: Context,
+        filename: String,
+        mediaType: String,
+        onSuccess: (String) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        suspend fun makeWhisperRequest(): String {
+            val (endpoint, languageCode, speechToTextBackend, apiKey, apiTimeout, model, postprocessing, addTrailingSpace) = context.dataStore.data.map { preferences: Preferences ->
+                Config(
+                    preferences[ENDPOINT] ?: "",
+                    preferences[LANGUAGE_CODE] ?: "",
+                    preferences[SPEECH_TO_TEXT_BACKEND] ?: context.getString(R.string.settings_option_openai_api),
+                    preferences[API_KEY] ?: "",
+                    preferences[API_TIMEOUT] ?: "60",
+                    preferences[MODEL] ?: "",
+                    preferences[POSTPROCESSING] ?: context.getString(R.string.settings_option_no_conversion),
+                    preferences[ADD_TRAILING_SPACE] ?: false
+                )
+            }.first()
+
+            if (endpoint == "") {
+                throw Exception(context.getString(R.string.error_endpoint_unset))
+            }
+
+            val timeoutSeconds = apiTimeout.toIntOrNull()?.takeIf { it > 0 } ?: 60
+            val client = OkHttpClient.Builder()
+                .connectTimeout(timeoutSeconds.toLong(), TimeUnit.SECONDS)
+                .readTimeout(timeoutSeconds.toLong(), TimeUnit.SECONDS)
+                .writeTimeout(timeoutSeconds.toLong(), TimeUnit.SECONDS)
+                .build()
+            val request = buildWhisperRequest(
+                context,
+                filename,
+                mediaType,
+                speechToTextBackend,
+                endpoint,
+                languageCode,
+                apiKey,
+                model
+            )
+            val response = client.newCall(request).execute()
+
+            if (!response.isSuccessful || response.code / 100 != 2) {
+                throw Exception(response.body!!.string().replace('\n', ' '))
+            }
+
+            var rawText = response.body!!.string().trim()
+
+            if (speechToTextBackend == context.getString(R.string.settings_option_nvidia_nim) &&
+                rawText.startsWith("\"") && rawText.endsWith("\"")) {
+                rawText = rawText.substring(1, rawText.length - 1).trim()
+            }
+
+            val processedText = when (postprocessing) {
+                context.getString(R.string.settings_option_to_simplified) -> ChineseUtils.tw2s(rawText)
+                context.getString(R.string.settings_option_to_traditional) -> ChineseUtils.s2tw(rawText)
+                else -> rawText
+            }
+
+            return processedText + if (addTrailingSpace) " " else ""
+        }
+
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                val result = makeWhisperRequest()
+                File(filename).delete()
+                withContext(Dispatchers.Main) {
+                    onSuccess(result)
+                }
+            } catch (e: CancellationException) {
+                File(filename).delete()
+            } catch (e: Exception) {
+                val errorMsg = e.message ?: "Unknown transcription error"
+                withContext(Dispatchers.Main) {
+                    onError(errorMsg)
+                }
+            }
+        }
+    }
+
     fun startAsync(
         context: Context,
         filename: String,
